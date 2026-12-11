@@ -1,13 +1,47 @@
 import { NextResponse } from "next/server";
+import Redis from "ioredis";
 
 export const runtime = "nodejs";
 
-function supabaseConfig() {
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return null;
-  return { url: url.replace(/\/$/, ""), key };
+let redis: Redis | null = null;
+
+function getRedis() {
+  const url = process.env.REDIS_URL;
+  if (!url) return null;
+  if (!redis) redis = new Redis(url, { maxRetriesPerRequest: 2, enableReadyCheck: true });
+  return redis;
 }
+
+// Incrementing the view count and enforcing its limit in one Lua script
+// prevents simultaneous requests from exceeding the configured maximum.
+const OPEN_PASTE_SCRIPT = `
+local values = redis.call("HGETALL", KEYS[1])
+if #values == 0 then return nil end
+
+local paste = {}
+for i = 1, #values, 2 do
+  paste[values[i]] = values[i + 1]
+end
+
+local now = tonumber(ARGV[1])
+local expiresAt = tonumber(paste.expiresAt or "")
+if expiresAt and expiresAt > 0 and expiresAt <= now then
+  redis.call("DEL", KEYS[1])
+  return nil
+end
+
+local views = tonumber(paste.views or "0")
+local maxViews = tonumber(paste.maxViews or "0")
+if maxViews > 0 and views >= maxViews then
+  redis.call("DEL", KEYS[1])
+  return nil
+end
+
+views = views + 1
+redis.call("HSET", KEYS[1], "views", tostring(views))
+paste.views = tostring(views)
+return cjson.encode(paste)
+`;
 
 export async function GET(
   _request: Request,
@@ -18,50 +52,37 @@ export async function GET(
     return NextResponse.json({ error: "Paste not found." }, { status: 404 });
   }
 
-  const config = supabaseConfig();
-  if (!config) {
+  const client = getRedis();
+  if (!client) {
     return NextResponse.json(
-      { error: "Backend is not configured. Add the Supabase environment variables." },
+      { error: "Backend is not configured. Add REDIS_URL to your environment variables." },
       { status: 503 },
     );
   }
 
   try {
-    const response = await fetch(`${config.url}/rest/v1/rpc/open_paste`, {
-      method: "POST",
-      headers: {
-        apikey: config.key,
-        Authorization: `Bearer ${config.key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ paste_id: id }),
-      cache: "no-store",
-    });
-    const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      console.error("Supabase paste retrieval failed:", data);
-      return NextResponse.json({ error: "Could not retrieve this paste." }, { status: 502 });
-    }
-    if (!Array.isArray(data) || data.length === 0) {
+    const result = await client.eval(OPEN_PASTE_SCRIPT, 1, `paste:${id}`, Date.now());
+    if (typeof result !== "string") {
       return NextResponse.json(
         { error: "This paste is unavailable, expired, or has reached its view limit." },
         { status: 404 },
       );
     }
-    const row = data[0];
+
+    const row = JSON.parse(result) as Record<string, string>;
     return NextResponse.json({
       paste: {
         id: row.id,
         title: row.title,
         content: row.content,
-        createdAt: new Date(row.created_at).getTime(),
-        expiresAt: row.expires_at ? new Date(row.expires_at).getTime() : null,
-        maxViews: row.max_views,
-        views: row.views,
+        createdAt: Number(row.createdAt),
+        expiresAt: row.expiresAt ? Number(row.expiresAt) : null,
+        maxViews: Number(row.maxViews),
+        views: Number(row.views),
       },
     });
   } catch (error) {
-    console.error("Paste retrieval failed:", error);
-    return NextResponse.json({ error: "The paste service is temporarily unavailable." }, { status: 502 });
+    console.error("Redis paste retrieval failed:", error);
+    return NextResponse.json({ error: "Could not retrieve this paste. Check your Redis connection." }, { status: 502 });
   }
 }
