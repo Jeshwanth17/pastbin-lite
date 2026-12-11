@@ -106,7 +106,7 @@ export default function Home() {
       const recent: RecentPaste = {
         id: paste.id,
         title: paste.title,
-        createdAt: new Date(paste.created_at).getTime(),
+        createdAt: Number(paste.createdAt),
         views: 0,
       };
       const next = [...readRecent().filter((item) => item.id !== recent.id), recent].slice(-30);
