@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import Redis from "ioredis";
 
 export const runtime = "nodejs";
 
@@ -11,18 +12,20 @@ const expiryDurations: Record<string, number | null> = {
   "30d": 30 * 24 * 60 * 60 * 1000,
 };
 
-function supabaseConfig() {
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return null;
-  return { url: url.replace(/\/$/, ""), key };
+let redis: Redis | null = null;
+
+function getRedis() {
+  const url = process.env.REDIS_URL;
+  if (!url) return null;
+  if (!redis) redis = new Redis(url, { maxRetriesPerRequest: 2, enableReadyCheck: true });
+  return redis;
 }
 
 export async function POST(request: Request) {
-  const config = supabaseConfig();
-  if (!config) {
+  const client = getRedis();
+  if (!client) {
     return NextResponse.json(
-      { error: "Backend is not configured. Add the Supabase environment variables." },
+      { error: "Backend is not configured. Add REDIS_URL to your environment variables." },
       { status: 503 },
     );
   }
@@ -39,51 +42,35 @@ export async function POST(request: Request) {
   const expiry = typeof body.expiry === "string" ? body.expiry : "never";
   const maxViews = Number(body.maxViews ?? 0);
 
-  if (!content.trim()) {
-    return NextResponse.json({ error: "Paste content is required." }, { status: 400 });
-  }
-  if (content.length > 200000) {
-    return NextResponse.json({ error: "Paste content must be 200,000 characters or fewer." }, { status: 400 });
-  }
-  if (!(expiry in expiryDurations)) {
-    return NextResponse.json({ error: "Invalid expiry option." }, { status: 400 });
-  }
+  if (!content.trim()) return NextResponse.json({ error: "Paste content is required." }, { status: 400 });
+  if (content.length > 200000) return NextResponse.json({ error: "Paste content must be 200,000 characters or fewer." }, { status: 400 });
+  if (!(expiry in expiryDurations)) return NextResponse.json({ error: "Invalid expiry option." }, { status: 400 });
   if (!Number.isInteger(maxViews) || maxViews < 0 || maxViews > 100000) {
     return NextResponse.json({ error: "Invalid maximum view count." }, { status: 400 });
   }
 
-  const now = new Date();
+  const now = Date.now();
   const duration = expiryDurations[expiry];
   const paste = {
     id: crypto.randomUUID().replaceAll("-", "").slice(0, 12),
     title: title || "Untitled paste",
     content,
-    created_at: now.toISOString(),
-    expires_at: duration === null ? null : new Date(now.getTime() + duration).toISOString(),
-    max_views: maxViews,
+    createdAt: now,
+    expiresAt: duration === null ? null : now + duration,
+    maxViews,
     views: 0,
   };
 
   try {
-    const response = await fetch(`${config.url}/rest/v1/pastes`, {
-      method: "POST",
-      headers: {
-        apikey: config.key,
-        Authorization: `Bearer ${config.key}`,
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify(paste),
-      cache: "no-store",
-    });
-    const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      console.error("Supabase paste insert failed:", data);
-      return NextResponse.json({ error: "Could not save the paste. Check the database setup." }, { status: 502 });
-    }
-    return NextResponse.json({ paste: data?.[0] }, { status: 201 });
+    const key = `paste:${paste.id}`;
+    const fields = Object.fromEntries(
+      Object.entries(paste).map(([field, value]) => [field, value === null ? "" : String(value)]),
+    );
+    await client.hset(key, fields);
+    if (duration !== null) await client.pexpire(key, duration);
+    return NextResponse.json({ paste }, { status: 201 });
   } catch (error) {
-    console.error("Paste creation failed:", error);
-    return NextResponse.json({ error: "The paste service is temporarily unavailable." }, { status: 502 });
+    console.error("Redis paste creation failed:", error);
+    return NextResponse.json({ error: "Could not save the paste. Check your Redis connection." }, { status: 502 });
   }
 }
