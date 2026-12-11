@@ -12,42 +12,22 @@ type Paste = {
   views: number;
 };
 
-const STORAGE_KEY = "pastebin-lite-pastes-v1";
-const expiryOptions: Record<string, number> = {
-  "10m": 10 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-  "1d": 24 * 60 * 60 * 1000,
-  "7d": 7 * 24 * 60 * 60 * 1000,
-  "30d": 30 * 24 * 60 * 60 * 1000,
+type RecentPaste = {
+  id: string;
+  title: string;
+  createdAt: number;
+  views: number;
 };
 
-function readPastes(): Paste[] {
+const RECENT_KEY = "pastebin-lite-recent-v2";
+
+function readRecent(): RecentPaste[] {
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-    return Array.isArray(parsed) ? parsed : [];
+    const value = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(value) ? value : [];
   } catch {
     return [];
   }
-}
-
-function writePastes(pastes: Paste[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(pastes));
-}
-
-function validPastes(pastes: Paste[]) {
-  const now = Date.now();
-  return pastes.filter(
-    (paste) =>
-      (!paste.expiresAt || paste.expiresAt > now) &&
-      (paste.maxViews === 0 || paste.views < paste.maxViews),
-  );
-}
-
-function makeId() {
-  return (
-    globalThis.crypto?.randomUUID?.() ||
-    `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
-  ).replaceAll("-", "").slice(0, 12);
 }
 
 function formatDate(timestamp: number) {
@@ -59,44 +39,42 @@ export default function Home() {
   const [content, setContent] = useState("");
   const [expiry, setExpiry] = useState("never");
   const [maxViews, setMaxViews] = useState("0");
-  const [pastes, setPastes] = useState<Paste[]>([]);
+  const [pastes, setPastes] = useState<RecentPaste[]>([]);
   const [notice, setNotice] = useState("");
   const [noticeType, setNoticeType] = useState<"success" | "error">("success");
   const [shareUrl, setShareUrl] = useState("");
   const [activePaste, setActivePaste] = useState<Paste | null>(null);
-  const [origin, setOrigin] = useState("");
+  const [loading, setLoading] = useState(false);
 
   const refresh = useCallback(() => {
-    const cleaned = validPastes(readPastes());
-    writePastes(cleaned);
-    setPastes(cleaned);
+    setPastes(readRecent());
   }, []);
 
   useEffect(() => {
-    setOrigin(window.location.origin + window.location.pathname);
     refresh();
-    const openFromHash = () => {
+    const openFromHash = async () => {
       const match = window.location.hash.match(/^#paste=([a-zA-Z0-9]+)/);
       if (!match) {
         setActivePaste(null);
         return;
       }
-      const found = validPastes(readPastes()).find((paste) => paste.id === match[1]);
-      if (!found) {
-        setNotice("This paste is unavailable, expired, or has reached its view limit.");
-        setNoticeType("error");
+      setLoading(true);
+      setNotice("");
+      try {
+        const response = await fetch(`/api/pastes/${encodeURIComponent(match[1])}`, { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "This paste is unavailable, expired, or has reached its view limit.");
+        setActivePaste(data.paste as Paste);
+        setPastes((current) => current.map((item) => item.id === match[1] ? { ...item, views: data.paste.views } : item));
+      } catch (error) {
         setActivePaste(null);
-        return;
+        setNotice(error instanceof Error ? error.message : "Unable to open this paste.");
+        setNoticeType("error");
+      } finally {
+        setLoading(false);
       }
-      const updated = { ...found, views: found.views + 1 };
-      const all = validPastes(readPastes()).map((paste) =>
-        paste.id === updated.id ? updated : paste,
-      );
-      writePastes(all);
-      setPastes(all);
-      setActivePaste(updated);
     };
-    openFromHash();
+    void openFromHash();
     window.addEventListener("hashchange", openFromHash);
     return () => window.removeEventListener("hashchange", openFromHash);
   }, [refresh]);
@@ -108,31 +86,39 @@ export default function Home() {
     setNoticeType(type);
   }
 
-  function createPaste(event: FormEvent<HTMLFormElement>) {
+  async function createPaste(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!content.trim()) {
       showNotice("Please enter some content before creating a paste.", "error");
       return;
     }
-    const now = Date.now();
-    const paste: Paste = {
-      id: makeId(),
-      title: title.trim() || "Untitled paste",
-      content,
-      createdAt: now,
-      expiresAt: expiry === "never" ? null : now + expiryOptions[expiry],
-      maxViews: Number(maxViews),
-      views: 0,
-    };
-    const next = [...validPastes(readPastes()), paste];
+    setLoading(true);
+    setShareUrl("");
     try {
-      writePastes(next);
+      const response = await fetch("/api/pastes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, content, expiry, maxViews: Number(maxViews) }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not create the paste.");
+      const paste = data.paste;
+      const recent: RecentPaste = {
+        id: paste.id,
+        title: paste.title,
+        createdAt: new Date(paste.created_at).getTime(),
+        views: 0,
+      };
+      const next = [...readRecent().filter((item) => item.id !== recent.id), recent].slice(-30);
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
       setPastes(next);
-      const url = `${origin || window.location.origin + window.location.pathname}#paste=${paste.id}`;
+      const url = `${window.location.origin}${window.location.pathname}#paste=${paste.id}`;
       setShareUrl(url);
-      showNotice("Your paste has been created.");
-    } catch {
-      showNotice("Unable to save this paste. Browser storage may be unavailable or full.", "error");
+      showNotice("Your paste has been saved. Anyone with the link can open it.");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Unable to create paste.", "error");
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -145,7 +131,7 @@ export default function Home() {
     }
   }
 
-  function openPaste(paste: Paste) {
+  function openPaste(paste: RecentPaste) {
     window.location.hash = `paste=${paste.id}`;
   }
 
@@ -156,13 +142,11 @@ export default function Home() {
     setNotice("");
   }
 
-  function clearAll() {
-    if (!window.confirm("Delete every paste stored in this browser?")) return;
-    writePastes([]);
+  function clearRecent() {
+    if (!window.confirm("Clear the recent-pastes list on this browser? This will not delete pastes from the server.")) return;
+    localStorage.removeItem(RECENT_KEY);
     setPastes([]);
-    setActivePaste(null);
-    setShareUrl("");
-    showNotice("All browser-stored pastes have been deleted.");
+    showNotice("Recent-pastes list cleared. Existing shared links remain available.");
   }
 
   return (
@@ -185,6 +169,7 @@ export default function Home() {
       </section>
 
       {notice && <div className={`notice notice-${noticeType}`} role="status">{notice}</div>}
+      {loading && <div className="notice" role="status">Please wait…</div>}
 
       {activePaste ? (
         <section className="panel paste-view">
@@ -211,9 +196,9 @@ export default function Home() {
                 <div><label className="field-label" htmlFor="expiry">Expiration</label><select id="expiry" className="text-input" value={expiry} onChange={(event) => setExpiry(event.target.value)}><option value="never">Never</option><option value="10m">10 minutes</option><option value="1h">1 hour</option><option value="1d">1 day</option><option value="7d">7 days</option><option value="30d">30 days</option></select></div>
                 <div><label className="field-label" htmlFor="views">Maximum views</label><select id="views" className="text-input" value={maxViews} onChange={(event) => setMaxViews(event.target.value)}><option value="0">Unlimited</option><option value="1">1 view</option><option value="5">5 views</option><option value="10">10 views</option><option value="25">25 views</option><option value="100">100 views</option></select></div>
               </div>
-              <div className="form-actions"><button className="button button-primary" type="submit">Create paste <span>↗</span></button><button className="button button-quiet" type="button" onClick={() => { setTitle(""); setContent(""); setExpiry("never"); setMaxViews("0"); setShareUrl(""); }}>Clear</button><span className="storage-note">Saved in this browser for now</span></div>
+              <div className="form-actions"><button className="button button-primary" type="submit" disabled={loading}>{loading ? "Saving…" : <>Create paste <span>↗</span></>}</button><button className="button button-quiet" type="button" onClick={() => { setTitle(""); setContent(""); setExpiry("never"); setMaxViews("0"); setShareUrl(""); }}>Clear</button><span className="storage-note">Pastes are stored securely in the database</span></div>
             </form>
-            {shareUrl && <div className="share-result"><div className="share-title"><span className="success-dot" /> Paste created successfully</div><div className="share-controls"><input className="text-input" value={shareUrl} readOnly aria-label="Share link" /><button className="button button-secondary" type="button" onClick={() => copyText(shareUrl, "Share link")}>Copy link</button></div><p>This preview stores data in this browser. Shared links are not yet available to other devices until a backend API is connected.</p></div>}
+            {shareUrl && <div className="share-result"><div className="share-title"><span className="success-dot" /> Paste created successfully</div><div className="share-controls"><input className="text-input" value={shareUrl} readOnly aria-label="Share link" /><button className="button button-secondary" type="button" onClick={() => copyText(shareUrl, "Share link")}>Copy link</button></div><p>This link can be opened from another device or browser until it expires or reaches its view limit.</p></div>}
           </section>
 
           <aside className="sidebar">
@@ -221,10 +206,10 @@ export default function Home() {
               <div className="feature-row"><span className="feature-icon">⌘</span><div><b>Any text or code</b><p>Share snippets, notes, logs and configuration files.</p></div></div>
               <div className="feature-row"><span className="feature-icon">◷</span><div><b>Expiry controls</b><p>Choose when a paste should automatically expire.</p></div></div>
               <div className="feature-row"><span className="feature-icon">#</span><div><b>View limits</b><p>Optionally limit how many times a paste can be opened.</p></div></div>
-              <div className="feature-row"><span className="feature-icon">↗</span><div><b>Shareable links</b><p>Open a saved paste directly from its generated URL in this browser.</p></div></div>
+              <div className="feature-row"><span className="feature-icon">↗</span><div><b>Cross-device links</b><p>Open your shared paste from any device with the link.</p></div></div>
             </section>
-            <section className="panel recent-panel"><div className="recent-heading"><h3>Recent pastes</h3><button type="button" className="text-button" onClick={clearAll}>Clear all</button></div>
-              {recentPastes.length === 0 ? <p className="empty-state">Your created pastes will appear here.</p> : <div className="recent-list">{recentPastes.map((paste) => <div className="recent-item" key={paste.id}><div className="recent-copy"><b>{paste.title || "Untitled paste"}</b><span>{new Date(paste.createdAt).toLocaleDateString()} · {paste.views} views</span></div><button type="button" onClick={() => openPaste(paste)}>Open</button></div>)}</div>}
+            <section className="panel recent-panel"><div className="recent-heading"><h3>Recent pastes</h3><button type="button" className="text-button" onClick={clearRecent}>Clear list</button></div>
+              {recentPastes.length === 0 ? <p className="empty-state">Pastes created on this browser will appear here.</p> : <div className="recent-list">{recentPastes.map((paste) => <div className="recent-item" key={paste.id}><div className="recent-copy"><b>{paste.title || "Untitled paste"}</b><span>{new Date(paste.createdAt).toLocaleDateString()} · {paste.views} views</span></div><button type="button" onClick={() => openPaste(paste)}>Open</button></div>)}</div>}
             </section>
           </aside>
         </div>
