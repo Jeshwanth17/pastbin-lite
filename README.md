@@ -1,27 +1,23 @@
 # Pastebin Lite
 
-A lightweight paste-sharing app built with Next.js. Paste content is stored in Supabase so a link can be opened from another device or browser.
+A lightweight paste-sharing app built with Next.js and Redis. Paste content is stored in Redis so a link can be opened from another device or browser.
 
-## Backend setup (Supabase)
+## Redis setup
 
-1. Create a project at https://supabase.com/.
-2. Open the project's **SQL Editor**.
-3. Open `supabase/schema.sql` from this repository, copy its full contents, and run it in the SQL Editor.
-4. In Supabase, open **Project Settings → API**. Copy the Project URL and the **service_role** secret key.
-5. In the Vercel project, open **Settings → Environment Variables** and add:
-   - `SUPABASE_URL` = your Supabase Project URL
-   - `SUPABASE_SERVICE_ROLE_KEY` = your service_role secret key
-6. Add the same variables to `.env.local` when running locally. Use `.env.example` as a template.
-7. Redeploy the Vercel project after adding the variables.
+1. Create or open your Redis database/provider and copy its connection URL.
+2. In Vercel, open **Project → Settings → Environment Variables**.
+3. Add `REDIS_URL` with the complete Redis connection string (often starts with `rediss://` for TLS).
+4. Apply it to Production and Preview as needed, save, then redeploy.
+5. For local development, put the same variable in `.env.local`. Use `.env.example` as a template.
 
-**Security:** `SUPABASE_SERVICE_ROLE_KEY` is a secret. It must remain server-side. Do not add the `NEXT_PUBLIC_` prefix, commit the real key, or paste it into client-side code. The API routes use this key on the server only.
+Keep `REDIS_URL` private. Do not prefix it with `NEXT_PUBLIC_`, commit the real value, or expose it in client-side code.
 
 ## API
 
 - `POST /api/pastes` creates a paste. JSON body: `{ "title": "Optional title", "content": "Paste text", "expiry": "never", "maxViews": 0 }`.
-- `GET /api/pastes/:id` opens a paste and atomically increments its view count. A paste is unavailable after its expiry or view limit is reached.
+- `GET /api/pastes/:id` opens a paste and atomically increments its view count.
 
-Expiry values: `never`, `10m`, `1h`, `1d`, `7d`, `30d`. A `maxViews` value of `0` means unlimited.
+Expiry values: `never`, `10m`, `1h`, `1d`, `7d`, `30d`. A `maxViews` value of `0` means unlimited. Redis TTL automatically removes pastes after their selected expiry; a Lua script enforces view limits atomically.
 
 ## Local development
 
@@ -30,4 +26,4 @@ npm install
 npm run dev
 ```
 
-Create `.env.local` with the Supabase values before testing paste creation.
+Configure `REDIS_URL` in `.env.local` before creating or opening pastes.
